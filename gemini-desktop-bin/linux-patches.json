@@ -1268,5 +1268,21 @@
       }
     },
     "fix": "$R = !1"
+  },
+  {
+    "id": "linux-will-quit-defer-reentry",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "arrow_function",
+      "pattern": "() => { clearTimeout($TIMER), $FLUSH(), $APP.app.quit() }",
+      "inside": {
+        "kind": "call_expression",
+        "has": {"pattern": "\"Application will quit; cleaning up helper IPC\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "() => { clearTimeout($TIMER), $FLUSH(), setTimeout(() => { $APP.app.quit(); }, 0) }"
   }
 ]
