@@ -24,6 +24,8 @@ const (
 
 	immediateReconnectMinUptime = 5 * time.Second
 
+	defaultActiveToolRemoveGrace = 60 * time.Second
+
 	defaultSessionRemoveGrace = 250 * time.Millisecond
 	noActiveSessionRetryDelay = 350 * time.Millisecond
 	maxNoActiveSessionRetries = 2
@@ -50,6 +52,9 @@ type managedSession struct {
 	chatIDs        map[string]bool
 	removeAfter    time.Time
 	handoffPending bool
+
+	inFlightTool     bool
+	lastToolActivity time.Time
 }
 
 // SessionManager supervises per-conversation ExecuteRemoteTools streams.
@@ -64,6 +69,7 @@ type SessionManager struct {
 	folders            *tools.FolderStore
 	toolLogDetail      string
 	removeGrace        time.Duration
+	activeToolGrace    time.Duration
 	noActiveRetries    int
 	noActiveRetryDelay time.Duration
 	now                func() time.Time
@@ -136,6 +142,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		folders:            cfg.Folders,
 		toolLogDetail:      normalizeToolLogDetail(cfg.ToolLogDetail),
 		removeGrace:        removeGrace,
+		activeToolGrace:    defaultActiveToolRemoveGrace,
 		noActiveRetries:    noActiveRetries,
 		noActiveRetryDelay: noActiveRetryDelay,
 		now:                nowFn,
@@ -309,9 +316,26 @@ func (sm *SessionManager) Reconcile(ctx context.Context) {
 			endedChatIDs = append(endedChatIDs, sm.markEndedLocked(sess)...)
 			continue
 		}
+		if sess.inFlightTool {
+			if sess.removeAfter.IsZero() {
+				sess.removeAfter = now.Add(sm.removeGrace)
+				sm.log.Printf("[connector] Session %s deferred removal while tool call in flight.", key)
+			}
+			continue
+		}
+		var toolDeadline time.Time
+		if !sess.lastToolActivity.IsZero() && sm.activeToolGrace > 0 {
+			toolDeadline = sess.lastToolActivity.Add(sm.activeToolGrace)
+		}
 		if sess.removeAfter.IsZero() {
-			sess.removeAfter = now.Add(sm.removeGrace)
-			sm.log.Printf("[connector] Session %s deferred removal for %s.", key, sm.removeGrace)
+			deadline := now.Add(sm.removeGrace)
+			if toolDeadline.After(deadline) {
+				deadline = toolDeadline
+			}
+			sess.removeAfter = deadline
+			sm.log.Printf("[connector] Session %s deferred removal for %s.", key, deadline.Sub(now))
+		} else if toolDeadline.After(sess.removeAfter) {
+			sess.removeAfter = toolDeadline
 		}
 		if !now.Before(sess.removeAfter) {
 			sess.removeAfter = time.Time{}
@@ -438,6 +462,25 @@ func (sm *SessionManager) recordChatID(sess *managedSession, chatID string) {
 	}
 	sess.chatIDs[chatID] = true
 	sm.mu.Unlock()
+}
+
+func (sm *SessionManager) beginToolCall(sess *managedSession) {
+	sm.mu.Lock()
+	sess.inFlightTool = true
+	sess.lastToolActivity = sm.now()
+	sm.mu.Unlock()
+}
+
+func (sm *SessionManager) endToolCall(sess *managedSession) {
+	sm.mu.Lock()
+	sess.inFlightTool = false
+	sess.lastToolActivity = sm.now()
+	reconcile := !sess.removeAfter.IsZero()
+	rctx := sm.rootCtx
+	sm.mu.Unlock()
+	if reconcile && rctx != nil && rctx.Err() == nil {
+		sm.Reconcile(rctx)
+	}
 }
 
 // AbortAccountAndWait cancels all active sessions belonging to accountKey and
@@ -624,6 +667,7 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 
 		if resp.ToolCall != nil && len(resp.ToolCall.FunctionCalls) > 0 {
 			sm.log.Printf("[connector] ToolCall received: %d call(s)", len(resp.ToolCall.FunctionCalls))
+			sm.beginToolCall(sess)
 			chatID := resp.ConversationID
 			if chatID == "" {
 				chatID = sess.key
@@ -637,11 +681,13 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 			}
 			responses := sm.executeFunctionCalls(ctx, execCtx, resp.ToolCall.FunctionCalls)
 
-			if err := stream.Send(&proto.ExecuteRemoteToolsRequest{
+			err := stream.Send(&proto.ExecuteRemoteToolsRequest{
 				ToolResult: &proto.ClientFunctionCallResult{
 					FunctionResponses: responses,
 				},
-			}); err != nil {
+			})
+			sm.endToolCall(sess)
+			if err != nil {
 				return false, connected, false, fmt.Errorf("send tool result: %w", err)
 			}
 			sm.log.Printf("[connector] ToolResult sent (%d response(s)).", len(responses))

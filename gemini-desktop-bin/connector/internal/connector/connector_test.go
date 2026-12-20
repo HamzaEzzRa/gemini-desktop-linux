@@ -1060,3 +1060,108 @@ func TestSessionManagerImmediateReconnect(t *testing.T) {
 	case <-time.After(400 * time.Millisecond):
 	}
 }
+
+func TestSessionManagerActiveToolRemoveGrace(t *testing.T) {
+	firstDone := make(chan struct{}, 1)
+	sendSecond := make(chan struct{})
+	secondDone := make(chan struct{}, 1)
+	closed := make(chan struct{}, 1)
+
+	sendCall := func(w http.ResponseWriter, msg *proto.ExecuteRemoteToolsResponse) {
+		b, _ := proto.Marshal(msg)
+		_ = rpc.WriteFrame(w, b)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := rpc.ReadFrame(r.Body); err != nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+
+		sendCall(w, &proto.ExecuteRemoteToolsResponse{ConnectAck: &proto.RemoteToolConnectResponse{Connected: true}})
+		sendCall(w, &proto.ExecuteRemoteToolsResponse{
+			ToolCall: &proto.ClientFunctionCallArgs{FunctionCalls: []*proto.FunctionCall{{Name: "test_noop", ID: "c1"}}},
+		})
+		if _, err := rpc.ReadFrame(r.Body); err != nil {
+			return
+		}
+		firstDone <- struct{}{}
+
+		select {
+		case <-sendSecond:
+		case <-r.Context().Done():
+			closed <- struct{}{}
+			return
+		}
+
+		sendCall(w, &proto.ExecuteRemoteToolsResponse{
+			ToolCall: &proto.ClientFunctionCallArgs{FunctionCalls: []*proto.FunctionCall{{Name: "test_noop", ID: "c2"}}},
+		})
+		if _, err := rpc.ReadFrame(r.Body); err != nil {
+			return
+		}
+		secondDone <- struct{}{}
+
+		<-r.Context().Done()
+		closed <- struct{}{}
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	client, err := rpc.NewClient(rpc.ClientConfig{
+		Endpoint:      srv.URL,
+		TLSConfig:     srv.Client().Transport.(*http.Transport).TLSClientConfig,
+		TokenProvider: rpc.StaticTokenProvider("test-token"),
+	})
+	if err != nil {
+		t.Fatalf("rpc.NewClient: %v", err)
+	}
+
+	sm := NewSessionManager(SessionManagerConfig{
+		DeviceID:    func() string { return "dev-1" },
+		AuthState:   func() (string, uint64, bool) { return "acct-1", 1, true },
+		Opener:      client.ExecuteRemoteTools,
+		Dispatcher:  tools.NewDispatcher(tools.Config{}),
+		RemoveGrace: 20 * time.Millisecond,
+	})
+	sm.activeToolGrace = 200 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		sm.Wait()
+	}()
+
+	sm.SetDesired(ctx, []string{"c_active_tool"})
+	select {
+	case <-firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first tool result")
+	}
+
+	sm.SetDesired(ctx, nil)
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case <-closed:
+		t.Fatal("stream closed before activeToolGrace elapsed")
+	default:
+	}
+
+	close(sendSecond)
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second tool result")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected stream to close after activeToolGrace elapsed")
+	}
+}

@@ -1530,6 +1530,7 @@ func TestAppEndToEndAdjacentTurnPreservesBackgroundCommand(t *testing.T) {
 	}
 	// Disable bwrap requirement if unavailable or ensure fast grace for test.
 	app.sessions.removeGrace = 100 * time.Millisecond
+	app.sessions.activeToolGrace = 100 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
