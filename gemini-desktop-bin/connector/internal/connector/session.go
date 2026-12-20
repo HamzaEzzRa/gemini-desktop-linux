@@ -22,6 +22,8 @@ const (
 	sessionRetryBase = 2 * time.Second
 	sessionRetryMax  = 30 * time.Second
 
+	immediateReconnectMinUptime = 5 * time.Second
+
 	defaultSessionRemoveGrace = 250 * time.Millisecond
 	noActiveSessionRetryDelay = 350 * time.Millisecond
 	maxNoActiveSessionRetries = 2
@@ -515,6 +517,7 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 		if ctx.Err() != nil {
 			return
 		}
+		streamStart := sm.now()
 		completed, connected, noActive, err := sm.runSingleStream(ctx, sess, devID)
 		if completed {
 			sm.mu.Lock()
@@ -558,6 +561,9 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 				sm.onAuthError()
 			}
 		}
+		if connected && sm.now().Sub(streamStart) >= immediateReconnectMinUptime && isImmediateReconnectErr(err) {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -568,6 +574,17 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 			backoff = sessionRetryMax
 		}
 	}
+}
+
+func isImmediateReconnectErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	var se *rpc.StatusError
+	if errors.As(err, &se) {
+		return se.Code == rpc.CodeUnavailable || se.Code == rpc.CodeInternal
+	}
+	return false
 }
 
 func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSession, devID string) (terminal bool, connected bool, noActive bool, err error) {
