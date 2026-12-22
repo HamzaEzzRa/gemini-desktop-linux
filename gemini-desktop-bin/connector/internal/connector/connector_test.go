@@ -961,6 +961,7 @@ func TestIsImmediateReconnectErr(t *testing.T) {
 		want bool
 	}{
 		{nil, true},
+		{fmt.Errorf("send tool result: %w", io.ErrClosedPipe), true},
 		{fmt.Errorf("recv: %w", &rpc.StatusError{Code: rpc.CodeUnavailable}), true},
 		{fmt.Errorf("recv: %w", &rpc.StatusError{Code: rpc.CodeInternal}), true},
 		{fmt.Errorf("recv: %w", &rpc.StatusError{Code: rpc.CodeUnauthenticated}), false},
@@ -1062,7 +1063,22 @@ func TestSessionManagerImmediateReconnect(t *testing.T) {
 }
 
 func TestSessionManagerActiveToolRemoveGrace(t *testing.T) {
-	firstDone := make(chan struct{}, 1)
+	workDir := t.TempDir()
+	folders, err := tools.NewFolderStore(t.TempDir(), []string{workDir}, nil, nil)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	args, err := proto.StructFromMap(map[string]any{"CommandLine": "sleep 0.5 && echo done", "Cwd": workDir})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ackSent := make(chan struct{})
+	sendFirst := make(chan struct{})
+	firstDone := make(chan []byte, 1)
 	sendSecond := make(chan struct{})
 	secondDone := make(chan struct{}, 1)
 	closed := make(chan struct{}, 1)
@@ -1084,13 +1100,24 @@ func TestSessionManagerActiveToolRemoveGrace(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 
 		sendCall(w, &proto.ExecuteRemoteToolsResponse{ConnectAck: &proto.RemoteToolConnectResponse{Connected: true}})
-		sendCall(w, &proto.ExecuteRemoteToolsResponse{
-			ToolCall: &proto.ClientFunctionCallArgs{FunctionCalls: []*proto.FunctionCall{{Name: "test_noop", ID: "c1"}}},
-		})
-		if _, err := rpc.ReadFrame(r.Body); err != nil {
+		close(ackSent)
+
+		select {
+		case <-sendFirst:
+		case <-r.Context().Done():
 			return
 		}
-		firstDone <- struct{}{}
+
+		sendCall(w, &proto.ExecuteRemoteToolsResponse{
+			ToolCall: &proto.ClientFunctionCallArgs{FunctionCalls: []*proto.FunctionCall{{Name: "RunCommand", ID: "c1", Args: args}}},
+		})
+		result, err := rpc.ReadFrame(r.Body)
+
+		if err != nil {
+			return
+		}
+
+		firstDone <- result
 
 		select {
 		case <-sendSecond:
@@ -1100,7 +1127,7 @@ func TestSessionManagerActiveToolRemoveGrace(t *testing.T) {
 		}
 
 		sendCall(w, &proto.ExecuteRemoteToolsResponse{
-			ToolCall: &proto.ClientFunctionCallArgs{FunctionCalls: []*proto.FunctionCall{{Name: "test_noop", ID: "c2"}}},
+			ToolCall: &proto.ClientFunctionCallArgs{FunctionCalls: []*proto.FunctionCall{{Name: "ListMcpServers", ID: "c2"}}},
 		})
 		if _, err := rpc.ReadFrame(r.Body); err != nil {
 			return
@@ -1127,10 +1154,11 @@ func TestSessionManagerActiveToolRemoveGrace(t *testing.T) {
 		DeviceID:    func() string { return "dev-1" },
 		AuthState:   func() (string, uint64, bool) { return "acct-1", 1, true },
 		Opener:      client.ExecuteRemoteTools,
-		Dispatcher:  tools.NewDispatcher(tools.Config{}),
-		RemoveGrace: 20 * time.Millisecond,
+		Dispatcher:  tools.NewDispatcher(tools.Config{EnableRemoteCommand: true, Folders: folders}),
+		RemoveGrace: 80 * time.Millisecond,
 	})
-	sm.activeToolGrace = 200 * time.Millisecond
+	sm.firstToolGrace = 400 * time.Millisecond
+	sm.activeToolGrace = 300 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {
@@ -1139,26 +1167,46 @@ func TestSessionManagerActiveToolRemoveGrace(t *testing.T) {
 	}()
 
 	sm.SetDesired(ctx, []string{"c_active_tool"})
+
 	select {
-	case <-firstDone:
+	case <-ackSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for handshake")
+	}
+
+	// The UI finishes before the first call. The command then outlasts both grace periods.
+	sm.SetDesired(ctx, nil)
+	time.Sleep(150 * time.Millisecond)
+	close(sendFirst)
+
+	select {
+	case frame := <-firstDone:
+		var result proto.ExecuteRemoteToolsRequest
+		err := proto.Unmarshal(frame, &result)
+
+		if err != nil || result.ToolResult == nil || len(result.ToolResult.FunctionResponses) != 1 {
+			t.Fatalf("invalid first tool result: %v, %v", result, err)
+		}
+
+		output := result.ToolResult.FunctionResponses[0].Response.AsMap()
+
+		if output["stdout"] != "done\n" {
+			t.Fatalf("command did not finish: %v", output)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for first tool result")
 	}
 
-	sm.SetDesired(ctx, nil)
-	time.Sleep(60 * time.Millisecond)
-	select {
-	case <-closed:
-		t.Fatal("stream closed before activeToolGrace elapsed")
-	default:
-	}
-
+	// A follow-up must still work after the ordinary removal deadline.
+	time.Sleep(120 * time.Millisecond)
 	close(sendSecond)
+
 	select {
 	case <-secondDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for second tool result")
 	}
+
 	select {
 	case <-closed:
 	case <-time.After(2 * time.Second):

@@ -234,6 +234,7 @@ func TestSessionManagerReconnectAllAndOnSessionEnd(t *testing.T) {
 		},
 		Logger: log.New(&bytes.Buffer{}, "", 0),
 	})
+	sm.firstToolGrace = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1060,6 +1061,7 @@ func TestSessionManagerPerKeyGracePreservesAdjacentTurnsAndIsolatesConcurrentCha
 		},
 		Logger: log.New(&bytes.Buffer{}, "", 0),
 	})
+	sm.firstToolGrace = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1821,6 +1823,7 @@ func TestSessionManagerConcurrentDesiredUpdatesDoNotReopenCompletedSession(t *te
 		},
 		Logger: log.New(&bytes.Buffer{}, "", 0),
 	})
+	sm.firstToolGrace = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {

@@ -24,8 +24,6 @@ const (
 
 	immediateReconnectMinUptime = 5 * time.Second
 
-	defaultActiveToolRemoveGrace = 60 * time.Second
-
 	defaultSessionRemoveGrace = 250 * time.Millisecond
 	noActiveSessionRetryDelay = 350 * time.Millisecond
 	maxNoActiveSessionRetries = 2
@@ -53,8 +51,8 @@ type managedSession struct {
 	removeAfter    time.Time
 	handoffPending bool
 
-	inFlightTool     bool
-	lastToolActivity time.Time
+	inFlightTool bool
+	keepUntil    time.Time
 }
 
 // SessionManager supervises per-conversation ExecuteRemoteTools streams.
@@ -69,6 +67,7 @@ type SessionManager struct {
 	folders            *tools.FolderStore
 	toolLogDetail      string
 	removeGrace        time.Duration
+	firstToolGrace     time.Duration
 	activeToolGrace    time.Duration
 	noActiveRetries    int
 	noActiveRetryDelay time.Duration
@@ -111,12 +110,15 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 	if logger == nil {
 		logger = log.Default()
 	}
+
 	removeGrace := cfg.RemoveGrace
+
 	if removeGrace == 0 {
 		removeGrace = defaultSessionRemoveGrace
 	} else if removeGrace < 0 {
 		removeGrace = 0
 	}
+
 	noActiveRetries := cfg.NoActiveRetries
 	if noActiveRetries == 0 {
 		noActiveRetries = maxNoActiveSessionRetries
@@ -142,7 +144,8 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		folders:            cfg.Folders,
 		toolLogDetail:      normalizeToolLogDetail(cfg.ToolLogDetail),
 		removeGrace:        removeGrace,
-		activeToolGrace:    defaultActiveToolRemoveGrace,
+		firstToolGrace:     time.Minute,
+		activeToolGrace:    time.Minute,
 		noActiveRetries:    noActiveRetries,
 		noActiveRetryDelay: noActiveRetryDelay,
 		now:                nowFn,
@@ -316,34 +319,29 @@ func (sm *SessionManager) Reconcile(ctx context.Context) {
 			endedChatIDs = append(endedChatIDs, sm.markEndedLocked(sess)...)
 			continue
 		}
+
+		if sess.removeAfter.IsZero() {
+			sess.removeAfter = now.Add(sm.removeGrace)
+			sm.log.Printf("[connector] Session %s removal requested (tool in flight=%t).", key, sess.inFlightTool)
+		}
+
 		if sess.inFlightTool {
-			if sess.removeAfter.IsZero() {
-				sess.removeAfter = now.Add(sm.removeGrace)
-				sm.log.Printf("[connector] Session %s deferred removal while tool call in flight.", key)
-			}
 			continue
 		}
-		var toolDeadline time.Time
-		if !sess.lastToolActivity.IsZero() && sm.activeToolGrace > 0 {
-			toolDeadline = sess.lastToolActivity.Add(sm.activeToolGrace)
+
+		if sess.keepUntil.After(sess.removeAfter) {
+			sess.removeAfter = sess.keepUntil
 		}
-		if sess.removeAfter.IsZero() {
-			deadline := now.Add(sm.removeGrace)
-			if toolDeadline.After(deadline) {
-				deadline = toolDeadline
-			}
-			sess.removeAfter = deadline
-			sm.log.Printf("[connector] Session %s deferred removal for %s.", key, deadline.Sub(now))
-		} else if toolDeadline.After(sess.removeAfter) {
-			sess.removeAfter = toolDeadline
-		}
+
 		if !now.Before(sess.removeAfter) {
+			sm.log.Printf("[connector] Session %s removal grace expired.", key)
 			sess.removeAfter = time.Time{}
 			sess.cancel()
 			delete(sm.active, key)
 			endedChatIDs = append(endedChatIDs, sm.markEndedLocked(sess)...)
 			continue
 		}
+
 		if earliestGrace.IsZero() || sess.removeAfter.Before(earliestGrace) {
 			earliestGrace = sess.removeAfter
 		}
@@ -467,14 +465,13 @@ func (sm *SessionManager) recordChatID(sess *managedSession, chatID string) {
 func (sm *SessionManager) beginToolCall(sess *managedSession) {
 	sm.mu.Lock()
 	sess.inFlightTool = true
-	sess.lastToolActivity = sm.now()
 	sm.mu.Unlock()
 }
 
 func (sm *SessionManager) endToolCall(sess *managedSession) {
 	sm.mu.Lock()
 	sess.inFlightTool = false
-	sess.lastToolActivity = sm.now()
+	sess.keepUntil = sm.now().Add(sm.activeToolGrace)
 	reconcile := !sess.removeAfter.IsZero()
 	rctx := sm.rootCtx
 	sm.mu.Unlock()
@@ -620,14 +617,13 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 }
 
 func isImmediateReconnectErr(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, io.ErrClosedPipe) {
 		return true
 	}
+
 	var se *rpc.StatusError
-	if errors.As(err, &se) {
-		return se.Code == rpc.CodeUnavailable || se.Code == rpc.CodeInternal
-	}
-	return false
+
+	return errors.As(err, &se) && (se.Code == rpc.CodeUnavailable || se.Code == rpc.CodeInternal)
 }
 
 func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSession, devID string) (terminal bool, connected bool, noActive bool, err error) {
@@ -663,6 +659,15 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 				return false, connected, true, nil
 			}
 			connected = true
+
+			// A reconnect must not keep an abandoned turn alive indefinitely.
+			sm.mu.Lock()
+
+			if sess.keepUntil.IsZero() {
+				sess.keepUntil = sm.now().Add(sm.firstToolGrace)
+			}
+
+			sm.mu.Unlock()
 		}
 
 		if resp.ToolCall != nil && len(resp.ToolCall.FunctionCalls) > 0 {
