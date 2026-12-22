@@ -938,6 +938,7 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     assert.ok(filenames.includes('export-chat.js'));
     assert.ok(filenames.includes('auto-allow-actions.js'));
     assert.ok(filenames.includes('default-tasks-mode.js'));
+    assert.ok(filenames.includes('focus-input-after-voice.js'));
 
     const messages = mgr.getState().messages;
     assert.ok(messages.btn_wrap_on && messages.btn_wrap_on.length > 0, `${locale} should define btn_wrap_on`);
@@ -955,7 +956,7 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
         assert.equal(s.target, 'all');
         assert.match(s.description, /bottom-left toolbar|左下角/);
       }
-      if (s.filename === 'default-tasks-mode.js') {
+      if (s.filename === 'default-tasks-mode.js' || s.filename === 'focus-input-after-voice.js') {
         assert.equal(s.target, 'all');
       }
       const source = fs.readFileSync(path.join(realBuiltinDir, s.filename), 'utf8');
@@ -2311,3 +2312,69 @@ test('built-in default-tasks-mode.js switches main and minichat to Tasks mode, r
     assert.equal(unsubShownCalled, 1);
   }
 });
+
+test('voice dictation restores prompt focus, respects other inputs and cancels pending retries', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const {env} = makeTempEnv(t)
+  const mgr = userscripts._createManagerForTests({env, builtinDir: path.join(__dirname, '..', 'userscripts')})
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['focus-input-after-voice.js']})
+
+  const wc = makeVmWebContents('https://gemini.google.com/app')
+  const {document, MiniElement} = createMiniDomStub()
+  const editor = document.body.appendChild(new MiniElement('rich-textarea')).appendChild(new MiniElement('div'))
+  editor.setAttribute('contenteditable', 'true')
+  editor.focus = () => { document.activeElement = editor }
+  const mic = document.body.appendChild(new MiniElement('speech-dictation-mic-button')).appendChild(new MiniElement('button'))
+  const other = document.body.appendChild(new MiniElement('input'))
+  document.activeElement = mic
+
+  let notify
+  let disconnected = false
+  wc._ctx.document = document
+  wc._ctx.MutationObserver = class {
+    constructor(callback) { notify = callback }
+    observe() {}
+    disconnect() { disconnected = true }
+  }
+  await mgr.injectIntoWebContents(wc)
+
+  function change(target) {
+    notify([{target}])
+    t.mock.timers.tick(40)
+  }
+
+  mic.setAttribute('aria-pressed', 'true')
+  change(mic)
+  t.mock.timers.tick(500)
+  assert.equal(document.activeElement, mic)
+
+  editor.textContent = 'hello'
+  mic.setAttribute('aria-pressed', 'false')
+  change(mic)
+  t.mock.timers.tick(30)
+  assert.equal(document.activeElement, editor)
+
+  document.activeElement = other
+  editor.textContent = 'hello world'
+  change(editor)
+  t.mock.timers.tick(500)
+  assert.equal(document.activeElement, other)
+
+  // Dictated text can arrive without a detectable microphone transition.
+  document.activeElement = document.body
+  editor.textContent = 'hello world again'
+  change(editor)
+  t.mock.timers.tick(200)
+  assert.equal(document.activeElement, editor)
+
+  document.activeElement = mic
+  mic.setAttribute('aria-pressed', 'true')
+  change(mic)
+  mic.setAttribute('aria-pressed', 'false')
+  change(mic)
+  wc._window.__geminiUserscripts.cleanupAll()
+  t.mock.timers.tick(500)
+  assert.equal(document.activeElement, mic)
+  assert.equal(disconnected, true)
+  assert.equal(document._listeners.get('click')?.size || 0, 0)
+})
